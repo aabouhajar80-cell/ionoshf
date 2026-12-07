@@ -1,5 +1,10 @@
 """
+Mini-projet 17 — Électromagnétisme · Réalisé par Hajar Aabou · ENSA · Décembre 2026
 models.py — Modèle physique IonosHF (liaison HF Casablanca <-> navire, éruption solaire)
+
+Contenu : géométrie sphérique (angle d'incidence, MUF), profil temporel de l'éruption (flux X -> N_e),
+absorption de la couche D, bilan de liaison, LUF, optimisation (f, P), voyants, scénarios S01–S09,
+seuil de coupure totale.
 
 Conventions
 -----------
@@ -18,6 +23,7 @@ import pandas as pd
 R_T = 6371.0                                   # rayon terrestre moyen (km)
 F_X0 = 1e-6                                    # flux X de fond, classe C1 (W/m²)
 CLASSES = {"M5": 5e-5, "X1": 1e-4, "X5": 5e-4, "X10": 1e-3}   # pic GOES (W/m²)
+CLASSES_ALL = {**CLASSES, "Aucune": F_X0}      # "Aucune" = pas d'éruption (flux de fond)
 T_GRID = np.arange(-60.0, 241.0, 1.0)          # 12h00 -> 17h00, pas 1 min
 F_GRID = np.round(np.arange(3.0, 30.01, 0.1), 1)
 
@@ -43,6 +49,7 @@ class Params:
 
 
 def hfmt(minutes_depuis_12h: float) -> str:
+    """Formate un temps (minutes depuis 12h00) en heure locale, ex. 13h09."""
     mm = int(round(minutes_depuis_12h))
     return f"{12 + mm // 60}h{mm % 60:02d}"
 
@@ -63,6 +70,7 @@ def valider(p: Params, D: float | None = None) -> tuple[list[str], list[str]]:
 
 # ---------------------------------------------------------------- géométrie
 def _alpha1(D):
+    """Demi-angle au centre de la Terre (rad) : D / (2·R_T)."""
     return np.asarray(D, float) / (2 * R_T)
 
 
@@ -79,10 +87,12 @@ def distance_trajet(D, p: Params):
 
 
 def MUF(D, p: Params):
+    """Fréquence maximale utilisable (MHz) : loi de la sécante foF2 / cos(i_F)."""
     return p.foF2 / np.cos(np.radians(angle_incidence_F(D, p)))
 
 
 def f_max_op(D, p: Params):
+    """Fréquence maximale opérationnelle (MHz) : η·MUF."""
     return p.eta * MUF(D, p)
 
 
@@ -95,16 +105,18 @@ def secante_D(D, p: Params):
 
 # ---------------------------------------------------------------- éruption
 def t_pic(p: Params) -> float:
+    """Instant du pic de l'éruption (min après 13h) pour le profil à deux exponentielles."""
     return p.tau_r * p.tau_d / (p.tau_d - p.tau_r) * np.log(p.tau_d / p.tau_r)
 
 
 def flux_X(t, classe: str, p: Params):
+    """Flux de rayons X (W/m²) à l'instant t ; 'Aucune' = flux de fond (pas d'éruption)."""
     t = np.asarray(t, float)
     tp = t_pic(p)
     den = np.exp(-tp / p.tau_d) - np.exp(-tp / p.tau_r)
     tt = np.maximum(t, 0)
     g = np.where(t > 0, (np.exp(-tt / p.tau_d) - np.exp(-tt / p.tau_r)) / den, 0.0)
-    return F_X0 + (CLASSES[classe] - F_X0) * g
+    return F_X0 + (CLASSES_ALL[classe] - F_X0) * g
 
 
 def facteur_A(t, classe: str, p: Params):
@@ -112,12 +124,19 @@ def facteur_A(t, classe: str, p: Params):
     return np.sqrt(flux_X(t, classe, p) / F_X0)
 
 
+def frequence_plasma(t, classe: str, p: Params):
+    """Fréquence de plasma de la couche D (MHz) : f_p = 8,98·√N_e (Hz, N_e en m⁻³) — propriété électromagnétique du milieu."""
+    return 8.98 * np.sqrt(densite_electronique(t, classe, p)) / 1e6
+
+
 def densite_electronique(t, classe: str, p: Params):
+    """Densité électronique de la couche D (m⁻³)."""
     return p.N_e0 * facteur_A(t, classe, p)
 
 
 # ---------------------------------------------------------------- bilan de liaison
 def L_FS(f, D, p: Params):
+    """Pertes en espace libre (dB) sur le trajet oblique réel (ITU-R P.525)."""
     return 32.44 + 20 * np.log10(f) + 20 * np.log10(distance_trajet(D, p))
 
 
@@ -134,11 +153,11 @@ def P_r(t, f, D, P_t, classe: str, p: Params):
 
 
 def LUF(t, D, P_t, classe: str, p: Params):
-    """Plus basse fréquence assurant P_r >= P_min (30 MHz si aucune)."""
+    """Plus basse fréquence assurant P_r >= P_min ; NaN si aucune fréquence admissible."""
     scal = np.ndim(t) == 0
     t = np.atleast_1d(np.asarray(t, float))
     ok = P_r(t[None, :], F_GRID[:, None], D, P_t, classe, p) >= p.P_min
-    res = np.where(ok.any(axis=0), F_GRID[ok.argmax(axis=0)], 30.0)
+    res = np.where(ok.any(axis=0), F_GRID[ok.argmax(axis=0)], np.nan)
     return float(res[0]) if scal else res
 
 
@@ -201,6 +220,7 @@ def disponibilite(strategie: str, t, D, classe: str, p: Params, f0=16.0, P0=100.
 
 
 def trajectoire_optimale(D, classe: str, p: Params) -> pd.DataFrame:
+    """Consigne optimale (f, P) à chaque instant de T_GRID ; NaN si aucune solution."""
     sols = [optimiser(t, D, classe, p) for t in T_GRID]
     return pd.DataFrame({
         "heure": 13 + T_GRID / 60,
@@ -209,6 +229,7 @@ def trajectoire_optimale(D, classe: str, p: Params) -> pd.DataFrame:
 
 
 def tableau_classes(D, p: Params, f0=16.0, P0=100.0) -> pd.DataFrame:
+    """Tableau comparatif M5/X1/X5/X10 au pic de l'éruption (S06)."""
     tp, rows = t_pic(p), []
     for c in CLASSES:
         sol = optimiser(tp, D, c, p)
@@ -227,28 +248,61 @@ def tableau_classes(D, p: Params, f0=16.0, P0=100.0) -> pd.DataFrame:
 # ---------------------------------------------------------------- scénarios S01–S09
 # t = minutes depuis 12h00 (éruption à 60 ; pic X1 à ≈ 69 min = 13h09)
 SCENARIOS = [
-    dict(id="S01", label="12h00 — conditions normales",       t=0,  f=16.0, P=100,  D=1400, classe="X1",  opt=False),
+    dict(id="S01", label="absence d'éruption (conditions normales)", t=60, f=16.0, P=100, D=1400, classe="X1", opt=False, eruption=False),
     dict(id="S02", label="13h05 — montée de l'éruption X1",   t=65, f=16.0, P=100,  D=1400, classe="X1",  opt=False),
-    dict(id="S03", label="13h09 — pic X1, maintien 16 MHz",   t=69, f=16.0, P=100,  D=1400, classe="X1",  opt=False),
-    dict(id="S04", label="13h09 — pic X1, f = 18,5 MHz",      t=69, f=18.5, P=100,  D=1400, classe="X1",  opt=False),
-    dict(id="S05", label="13h09 — pic X1, P = 1000 W",        t=69, f=16.0, P=1000, D=1400, classe="X1",  opt=False),
-    dict(id="S06", label="13h09 — pic X5 (comparaison classes)", t=69, f=16.0, P=100, D=1400, classe="X5", opt=False),
-    dict(id="S07", label="13h09 — pic X1, D = 2000 km",       t=69, f=16.0, P=100,  D=2000, classe="X1",  opt=False),
-    dict(id="S08", label="13h09 — pic X1, optimisation auto", t=69, f=16.0, P=100,  D=1400, classe="X1",  opt=True),
+    dict(id="S03", label="13h09 — pic X1, maintien 16 MHz",   t=69, pic=True, f=16.0, P=100,  D=1400, classe="X1",  opt=False),
+    dict(id="S04", label="13h09 — pic X1, f = 18,5 MHz",      t=69, pic=True, f=18.5, P=100,  D=1400, classe="X1",  opt=False),
+    dict(id="S05", label="13h09 — pic X1, P = 1000 W",        t=69, pic=True, f=16.0, P=1000, D=1400, classe="X1",  opt=False),
+    dict(id="S06", label="13h09 — pic X5 (comparaison classes)", t=69, pic=True, f=16.0, P=100, D=1400, classe="X5", opt=False),
+    dict(id="S07", label="13h09 — pic X1, D = 2000 km",       t=69, pic=True, f=16.0, P=100,  D=2000, classe="X1",  opt=False),
+    dict(id="S08", label="13h09 — pic X1, optimisation auto", t=69, pic=True, f=16.0, P=100,  D=1400, classe="X1",  opt=True),
     dict(id="S09", label="13h30 — éruption extrême X10",      t=90, f=16.0, P=100,  D=1400, classe="X10", opt=False),
 ]
 
 
+def seuil_coupure_totale(D, p: Params):
+    """
+    Amplification A = N_e/N_e0 au-delà de laquelle AUCUNE configuration (f <= η·MUF, P <= P_max)
+    ne tient le seuil. Comme L_D ∝ A, le seuil est analytique : A_crit = max_f (budget(f) / L_D(A=1, f)).
+    Retourne {'A','F','classe_X','f'} (F=None si la liaison est déjà impossible au calme) ou None.
+    """
+    f = F_GRID[(F_GRID >= 3.0) & (F_GRID <= f_max_op(D, p) + 1e-9)]
+    if f.size == 0:
+        return None
+    budget = (30 + 10 * np.log10(p.P_t_max) + p.G_t + p.G_r - p.P_min
+              - L_FS(f, D, p) - p.L_misc)                       # dB disponibles pour l'absorption D
+    A = budget / L_D(-1000.0, f, D, "Aucune", p)
+    i = int(np.argmax(A))
+    Ac = float(A[i])
+    if Ac < 1:
+        return {"A": Ac, "F": None, "classe_X": None, "f": float(f[i])}
+    F = F_X0 * Ac**2
+    return {"A": Ac, "F": F, "classe_X": F / 1e-4, "f": float(f[i])}
+
+
+def balayage_distance(classe: str, p: Params, f0=16.0, P0=100.0) -> pd.DataFrame:
+    rows = []
+    for D in range(100, 3001, 100):
+        sc = seuil_coupure_totale(D, p)
+        rows.append({"D (km)": D, "MUF (MHz)": round(float(MUF(D, p)), 1),
+                     "Coupure sans adaptation (min)": int((~disponibilite("fixe", T_GRID, D, classe, p, f0, P0)).sum()),
+                     "Coupure avec adaptation (min)": int((~disponibilite("optimal", T_GRID, D, classe, p)).sum()),
+                     "Seuil de coupure totale (classe X)": round(sc["classe_X"], 2) if sc and sc["classe_X"] else np.nan})
+    return pd.DataFrame(rows)
+
+
 def evaluer_scenario(sc: dict, p: Params) -> dict:
-    t, f, P = sc["t"] - 60, sc["f"], sc["P"]
+    cl = sc["classe"] if sc.get("eruption", True) else "Aucune"
+    t = (60 + round(t_pic(p)) if sc.get("pic") else sc["t"]) - 60
+    f, P, D = sc["f"], sc["P"], sc["D"]
     if sc["opt"]:
-        sol = optimiser(t, sc["D"], sc["classe"], p)
+        sol = optimiser(t, D, cl, p)
         if sol:
             f, P = sol["f"], sol["P"]
-    pr = float(P_r(t, f, sc["D"], P, sc["classe"], p))
-    return {"Scénario": f"{sc['id']} — {sc['label']}", "Classe": sc["classe"],
-            "D (km)": sc["D"], "f (MHz)": f, "P (W)": P,
-            "MUF (MHz)": round(float(MUF(sc["D"], p)), 1),
-            "L_D (dB)": round(float(L_D(t, f, sc["D"], sc["classe"], p)), 1),
+    pr = float(P_r(t, f, D, P, cl, p))
+    return {"Scénario": f"{sc['id']} — {sc['label']}", "Classe": cl if cl != "Aucune" else "—",
+            "D (km)": D, "f (MHz)": f, "P (W)": P,
+            "MUF (MHz)": round(float(MUF(D, p)), 1),
+            "L_D (dB)": round(float(L_D(t, f, D, cl, p)), 1),
             "P_r (dBm)": round(pr, 1), "Marge (dB)": round(pr - p.P_min, 1),
-            "Voyant": etat(t, f, sc["D"], P, sc["classe"], p)}
+            "Voyant": etat(t, f, D, P, cl, p)}
